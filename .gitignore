@@ -1,5 +1,27 @@
+# Local secrets and environment
 .env
-.lindy2api-state.json
-*.log
-node_modules/
+.env.*
+!.env.example
+
+# Lindy browser/session artifacts
 *.har
+*.har.json
+*.log
+*.trace
+
+# Runtime state
+.lindy2api-state.json
+.lindy2api-state.sqlite*
+
+# Dependencies and package-manager output
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

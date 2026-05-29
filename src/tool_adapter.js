@@ -92,10 +92,10 @@ export function parseToolAdapterResponse(text, tools) {
 
   if (toolCalls.length === 0) {
     return {
-      content: text,
+      content: "",
       toolCalls: [],
       raw: text,
-      parsed: true,
+      parsed: false,
     };
   }
 
@@ -107,8 +107,16 @@ export function parseToolAdapterResponse(text, tools) {
   };
 }
 
-export function renderToolRepairPrompt({ previousText, tools, docsUrl = "" }) {
+export function renderToolRepairPrompt({
+  previousText,
+  messages = [],
+  tools,
+  docsUrl = "",
+}) {
   const specs = normalizeTools(tools);
+  const renderedMessages = messages
+    .map((message) => `${message.role.toUpperCase()}:\n${message.content}`)
+    .join("\n\n");
   const docsInstruction = docsUrl
     ? `Reference: ${docsUrl}.`
     : "";
@@ -127,6 +135,9 @@ export function renderToolRepairPrompt({ previousText, tools, docsUrl = "" }) {
     "",
     "Previous response:",
     previousText,
+    "",
+    "Original conversation:",
+    renderedMessages,
   ].join("\n");
 }
 

@@ -1,89 +1,337 @@
 # Lindy2API
 
-OpenAI-compatible shim for Lindy.ai's internal chat APIs.
+OpenAI-совместимый прокси для Lindy.ai chat.
 
-It exposes:
+Lindy2API предоставляет минимальный OpenAI-подобный API поверх внутренних
+браузерных API Lindy, чтобы такие клиенты, как OpenCode, OmniRoute, Continue,
+Cline, Roo Code, OpenWebUI и LibreChat, могли использовать подписку Lindy как
+провайдера.
 
 ```http
 GET  /v1/models
 POST /v1/chat/completions
 ```
 
-It also supports OpenAI-style `tools` / `tool_calls` through a prompt adapter. Lindy does not have native OpenAI tool calling, so Lindy2API asks Lindy for strict JSON and converts that into OpenAI-compatible tool calls for clients such as OpenCode.
+## Требования
 
-The current MVP uses:
+- Node.js 22 или новее.
+- Действующая браузерная сессия `chat.lindy.ai`.
 
-- GraphQL `createTaskFromUserMessage` to create a Lindy task from the OpenAI messages.
-- GraphQL `requestWsAuthToken` to authenticate the websocket.
-- SocketCluster `sub-task$$<subTaskId>` events to collect `TaskEventMessageSent`, `streamEventText`, and completion status.
+Зависимости npm не требуются.
 
-## Setup
+## Установка
 
-Copy `.env.example` to `.env` and fill at least:
+Скопируйте пример файла окружения:
+
+```bash
+cp .env.example .env
+```
+
+В Windows PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Заполните как минимум куки:
 
 ```env
 LINDY_COOKIE=lsid=...
 ```
 
-`LINDY_WORKSPACE_URL` is not a chat id. It only selects the Lindy workspace/account, for example `gregs-workspace-36` from a URL like `https://chat.lindy.ai/gregs-workspace-36/lindy/...`. If omitted, the server tries to use the first workspace from the browser session.
+Взять можно со страницы chat.lindy.ai -> F12 -> Хранилище ->  Куки -> https://chat.lindy.ai -> запись с именем lsid
+Можно вставить полный заголовок `Cookie` или только значение `lsid`.
 
-If `LINDY_AGENT_DEFINITION_ID` is omitted, the server tries to discover the Lindy Assistant managed agent from `HomeLayoutQuery`.
 
-Start:
+### Base URL
 
-```bash
-node src/server.js
+По умолчанию сервер доступен по адресу:
+
+```
+http://localhost:3000/v1
 ```
 
-The startup log prints the active port and available models. Change the port in `.env`:
+Порт можно изменить через переменную `PORT` в `.env`:
 
 ```env
 PORT=3000
 ```
 
-Use with an OpenAI-compatible client:
+
+### Модели
+
+Доступные модели выводятся после запуска скрипта, на данный момент:
+
+```
+auto
+gemini_3_5_flash_no_thinking
+gemini_3_1_pro
+gpt5_5
+claude4_7_opus
+claude4_6_sonnet
+claude4_5_haiku
+atlascloud_deepseek_v4_flash
+atlascloud_deepseek_v4_flash_max
+atlascloud_deepseek_v4_pro
+```
+
+Модель по умолчанию задаётся переменной `LINDY_DEFAULT_MODEL` (значение `auto`
+рекомендуется).
+
+### Важные моменты `.env`
+
+**`LINDY_COOKIE`** — самое главное. Это ваша браузерная сессия Lindy.
+Скопируйте полный Cookie-заголовок или значение `lsid=...` из браузера после
+входа на chat.lindy.ai.
+
+**`LINDY_WORKSPACE_URL`** — слага (slug) рабочего пространства из URL Lindy.
+Например, для:
+
+```text
+https://chat.lindy.ai/gregs-workspace-36/lindy/...
+```
+
+используйте:
+
+```env
+LINDY_WORKSPACE_URL=gregs-workspace-36
+```
+
+Если не указан, Lindy2API попытается определить рабочее пространство и агента
+Chief of Staff автоматически.
+
+**`LINDY_AGENT_DEFINITION_ID`** — ID агента Lindy. Опционально. Если не указан,
+используется Chief of Staff.
+
+**`LINDY2API_KEY`** — опциональный ключ доступа к прокси. Если задан, клиенты
+должны передавать `Authorization: Bearer <ключ>`. Если не задан, поле API key в
+клиентах может быть любым.
+
+
+## Запуск
+
+```bash
+node --no-warnings src/server.js
+```
+
+Сервер выводит base URL, порт, настройки таймаутов, бэкенд состояния и
+доступные модели Lindy.
+
+Или через npm:
+
+```bash
+npm start
+```
+
+## Настройка клиентов
+
+Для OpenCode, OmniRoute, Continue, Cline, Roo Code, OpenWebUI или любого
+OpenAI-совместимого клиента:
 
 ```text
 Base URL: http://localhost:3000/v1
-API key: anything, unless LINDY2API_KEY is set
-Model: auto or one of the Lindy model ids from /v1/models
+API key: любое значение, если не задан LINDY2API_KEY
+Модель: доступные ID выводятся после запуска скрипта.
 ```
 
-## Notes
 
-This project depends on browser session credentials. Do not commit `.env`, cookies, websocket JWTs, HAR files, identity IDs, or captured request headers.
+## Статус
 
-Lindy2API keeps session affinity for clients such as OpenCode. It maps a client session to a Lindy `subTaskId`, saves that mapping in `.lindy2api-state.json`, and reuses the same Lindy chat after proxy or computer restarts.
+Проект использует недокументированные API веб-приложения Lindy. Это
+экспериментальный мост, а не официальная интеграция. Lindy может изменить эти
+API в любой момент.
 
-Session keys are detected in this order:
+Проверенные возможности:
 
-- Headers: `X-Session-ID`, `X-OpenCode-Session-ID`, `Session_id`, `Session-ID`, `X-Amp-Thread-Id`, `X-Client-Request-Id`
-- Body fields: `metadata.user_id`, `metadata.session_id`, `metadata.conversation_id`, `metadata.thread_id`, `session_id`, `conversation_id`, `thread_id`
-- Fallback: hash of the first real user message
+- OpenAI-совместимый список моделей и чат-завершения.
+- Потоковые ответы через SSE-чанки в стиле OpenAI.
+- Создание задач Lindy и повторное использование сессий на клиент.
+- Постоянное сопоставление сессий через SQLite.
+- Поддержка `tools` / `tool_calls` через адаптер промптов для клиентов вроде
+  OpenCode.
+- Локальные admin-endpoints для просмотра и очистки сопоставлений сессий.
 
-The state file stores hashes and Lindy task ids, not prompt text. Starting a new chat in OpenCode or another client does not require a pre-created Lindy chat; the first request creates one automatically.
+Известные ограничения:
 
-For coding clients, `LINDY_INCLUDE_SYSTEM_MESSAGES=false` is the recommended default. OpenCode can send a very large system/developer prompt; forwarding that into Lindy as plain text can make Lindy answer about triggers or setup instead of the actual user task.
+- Вызов инструментов адаптируется через промпты, так как Lindy не поддерживает
+  нативный OpenAI-вызов инструментов.
+- Удаление разговора сейчас удаляет только локальное сопоставление Lindy2API,
+  но не чат в Lindy.ai.
+- Серверная отмена выполняющейся задачи Lindy пока не реализована.
+- Синхронизация заголовков зависит от порядка запроса заголовка клиентом и
+  переименования задачи Lindy.
 
-## Tool Calling
+## Как это работает
 
-When the client sends `tools`, Lindy2API switches into tool adapter mode:
+Lindy2API взаимодействует с теми же внутренними сервисами, что и
+`chat.lindy.ai`:
 
 ```text
-OpenCode tools -> Lindy JSON decision -> OpenAI tool_calls -> OpenCode executes
+OpenAI клиент
+  -> Lindy2API
+    -> GraphQL createTaskFromUserMessage / sendUserMessageToSubTask
+    -> SocketCluster sub-task$$<subTaskId>
+    -> OpenAI-совместимый ответ
 ```
 
-This enables file reads/writes and commands through OpenCode's own local tools. It is not native Lindy tool calling, so complex tool planning may be less reliable than with models that were trained for OpenAI/Anthropic tool use.
+Прокси использует:
 
-The tool prompt intentionally stays small. Lindy2API sends compact tool
-signatures such as `read(filePath*, offset, limit)` instead of forwarding the
-client's full tool documentation. For extra guidance, publish
-`docs/opencode-tools.md` to GitHub and set:
+- `https://api.lindy.ai/graphql`
+- `wss://ws.lindy.ai/socketcluster/`
+- SocketCluster события в реальном времени: `streamEventText`,
+  `TaskEventMessageSent`, `subTaskUpdated`
+
+
+## Переменные окружения
+
+Общие настройки:
+
+```env
+LINDY_DEFAULT_MODEL=auto
+LINDY_TIME_ZONE=Australia/Sydney
+LINDY_INCLUDE_SYSTEM_MESSAGES=false
+LINDY_MAX_MESSAGES=20
+```
+
+Таймауты:
+
+```env
+LINDY_COMPLETION_TIMEOUT_MS=120000
+LINDY_TOOL_COMPLETION_TIMEOUT_MS=900000
+LINDY_COMPLETION_SETTLE_MS=1500
+LINDY_STREAM_HEARTBEAT_MS=5000
+```
+
+Синхронизация заголовков:
+
+```env
+LINDY_TITLE_WAIT_MS=30000
+LINDY_TITLE_POLL_MS=1000
+```
+
+Состояние:
+
+```env
+LINDY_STATE_BACKEND=sqlite
+LINDY_STATE_DB_FILE=.lindy2api-state.sqlite
+LINDY_STATE_FILE=.lindy2api-state.json
+LINDY_MAX_CONVERSATIONS=100
+```
+
+SQLite используется по умолчанию. Если `node:sqlite` недоступен, Lindy2API
+автоматически переключается на JSON-хранилище. Существующее JSON-состояние
+импортируется в SQLite при первом запуске.
+
+## Сопоставление сессий
+
+Lindy2API хранит одну задачу Lindy на один обнаруженный клиентский разговор.
+Это позволяет продолжить чат в OpenCode в том же чате Lindy после перезапуска
+прокси или компьютера.
+
+Ключи сессии определяются в следующем порядке:
+
+- Заголовки: `X-Session-ID`, `X-OpenCode-Session-ID`, `Session_id`,
+  `Session-ID`, `X-Amp-Thread-Id`, `X-Client-Request-Id`
+- Поля тела: `metadata.user_id`, `metadata.session_id`,
+  `metadata.conversation_id`, `metadata.thread_id`, `session_id`,
+  `conversation_id`, `thread_id`
+- Запасной вариант: хеш первого реального сообщения пользователя
+
+Запасной вариант работает по принципу "best effort". Если ваш клиент может
+отправлять стабильный явный ID сессии, это надёжнее.
+
+## Admin Endpoints
+
+Эти endpoints управляют только локальной базой сопоставлений Lindy2API.
+
+```http
+GET    /v1/lindy/conversations
+DELETE /v1/lindy/conversations/{id-or-subTaskId}
+DELETE /v1/lindy/conversations?all=1
+```
+
+Примеры:
+
+```powershell
+Invoke-RestMethod http://localhost:3000/v1/lindy/conversations
+Invoke-RestMethod -Method Delete http://localhost:3000/v1/lindy/conversations/6a...
+Invoke-RestMethod -Method Delete "http://localhost:3000/v1/lindy/conversations?all=1"
+```
+
+## Вызов инструментов (Tool Calling)
+
+Когда клиент отправляет OpenAI `tools`, Lindy2API просит Lindy вернуть
+компактный JSON-конверт:
+
+```json
+{"type":"tool_call","tool_calls":[{"name":"read","arguments":{"filePath":"..."}}]}
+```
+
+или:
+
+```json
+{"type":"final","content":"Готово."}
+```
+
+Lindy2API преобразует валидные конверты инструментов в OpenAI-совместимые
+`tool_calls`. Локальный клиент, а не Lindy2API, выполняет эти инструменты.
+
+Для дополнительных подсказок по инструментам опубликуйте
+`docs/opencode-tools.md` как raw GitHub URL и установите:
 
 ```env
 LINDY_TOOL_DOCS_URL=https://raw.githubusercontent.com/YOUR_NAME/lindy2api/main/docs/opencode-tools.md
 ```
 
-When configured, Lindy can call `webfetch` on that URL if it is unsure how to
-format a tool call. Simple tasks should still use the compact signatures
-directly.
+Если Lindy возвращает текст вместо JSON, Lindy2API отправляет repair-промпт и
+пытается преобразовать ответ в валидный конверт инструмента.
+
+## Безопасность
+
+Относитесь к материалам браузерной сессии как к секретным:
+
+- `.env`
+- `lsid` куки
+- токены аутентификации WebSocket
+- HAR-файлы
+- идентификаторы Lindy, агентов и задач
+- файлы состояния SQLite / JSON
+
+Перед публикацией репозитория смените браузерную сессию Lindy,
+использовавшуюся при разработке, и убедитесь, что HAR-файлы и файлы состояния
+не попали в коммит.
+
+`.gitignore` настроен на исключение локальных секретов, HAR-файлов, логов,
+файлов состояния и папок зависимостей.
+
+## Разработка
+
+Проверка синтаксиса:
+
+```bash
+npm run check
+```
+
+Запуск:
+
+```bash
+npm start
+```
+
+или:
+
+```bash
+node --no-warnings src/server.js
+```
+
+## Структура проекта
+
+```text
+src/env.js             Парсинг переменных окружения
+src/server.js          HTTP API и SSE-стриминг
+src/lindy.js           GraphQL, WebSocket, состояние сессий
+src/socketcluster.js   Минимальный SocketCluster клиент
+src/openai.js          OpenAI-совместимые хелперы ответов
+src/tool_adapter.js    Адаптер промптов / вызова инструментов
+docs/opencode-tools.md Опциональная публичная документация инструментов
+```

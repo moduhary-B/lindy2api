@@ -13,6 +13,8 @@ import { hasToolRequest } from "./tool_adapter.js";
 
 const config = getConfig();
 const lindy = new LindyClient(config.lindy);
+const TITLE_REQUEST_PREFIX_RE =
+  /^generate\s+(?:a\s+)?(?:short\s+)?title\s+for\s+(?:this\s+)?(?:conversation|converstation|converstion|chat|session)\b\s*:?\s*/i;
 const colors = {
   reset: "\x1b[0m",
   bold: "\x1b[1m",
@@ -61,6 +63,45 @@ async function route(request, response) {
     return sendJson(response, 200, modelListResponse(models), requestId, startedAt);
   }
 
+  if (request.method === "GET" && url.pathname === "/v1/lindy/conversations") {
+    return sendJson(
+      response,
+      200,
+      {
+        object: "list",
+        data: lindy.listConversations(),
+      },
+      requestId,
+      startedAt,
+    );
+  }
+
+  if (request.method === "DELETE" && url.pathname === "/v1/lindy/conversations") {
+    if (url.searchParams.get("all") !== "1") {
+      throw new HttpError(
+        400,
+        "Use DELETE /v1/lindy/conversations/{id-or-subTaskId} or add ?all=1",
+      );
+    }
+    const deleted = lindy.clearConversations();
+    console.warn(`${colors.yellow}[state] cleared ${deleted} conversation mapping(s)${colors.reset}`);
+    return sendJson(response, 200, { deleted }, requestId, startedAt);
+  }
+
+  if (
+    request.method === "DELETE" &&
+    url.pathname.startsWith("/v1/lindy/conversations/")
+  ) {
+    const identifier = decodeURIComponent(
+      url.pathname.slice("/v1/lindy/conversations/".length),
+    );
+    const deleted = lindy.deleteConversation(identifier);
+    console.warn(
+      `${colors.yellow}[state] deleted ${deleted} conversation mapping(s) for ${identifier}${colors.reset}`,
+    );
+    return sendJson(response, 200, { deleted }, requestId, startedAt);
+  }
+
   if (request.method === "POST" && url.pathname === "/v1/chat/completions") {
     return handleChatCompletions(request, response, requestId, startedAt);
   }
@@ -77,21 +118,28 @@ async function handleChatCompletions(request, response, requestId, startedAt) {
   const body = await readJson(request);
   const requestModel = body.model || config.lindy.defaultModel || "auto";
   const session = extractSession(request, body);
-  const localTitle = maybeGenerateLocalTitle(body);
+  const titleRequest = getTitleRequest(body);
   const useToolAdapter = hasToolRequest(body);
   console.log(
     `${colors.cyan}[${requestId}] chat.completions model=${requestModel} stream=${Boolean(body.stream)} messages=${body.messages?.length ?? 0} tools=${body.tools?.length ?? 0} session=${session.source}:${session.hash.slice(0, 10)}${colors.reset}`,
   );
 
-  if (localTitle) {
-    console.log(`${colors.yellow}[${requestId}] local title-generation response${colors.reset}`);
+  if (titleRequest) {
+    const resolved = await resolveTitleResponse({
+      session,
+      titleRequest,
+      startedAt,
+    });
+    console.log(
+      `${colors.yellow}[${requestId}] title-generation response source=${resolved.source}${colors.reset}`,
+    );
     return sendLocalCompletion({
       response,
       requestId,
       startedAt,
       requestModel,
       stream: Boolean(body.stream),
-      content: localTitle,
+      content: resolved.title,
     });
   }
 
@@ -105,53 +153,102 @@ async function handleChatCompletions(request, response, requestId, startedAt) {
 
     let sentRole = false;
     let streamedContent = "";
+    let clientClosed = false;
+    const abortController = new AbortController();
+    const heartbeat = startSseHeartbeat(response, requestId, requestModel);
+    response.on("close", () => {
+      if (!response.writableEnded) {
+        clientClosed = true;
+        abortController.abort(new Error("client disconnected"));
+        console.warn(`${colors.yellow}[${requestId}] client disconnected during stream${colors.reset}`);
+      }
+    });
+    const writeRole = () => {
+      if (sentRole) return;
+      safeWrite(
+        response,
+        sseData({
+          ...streamChunk({ requestModel }),
+          choices: [
+            {
+              index: 0,
+              delta: { role: "assistant" },
+              finish_reason: null,
+            },
+          ],
+        }),
+      );
+      sentRole = true;
+    };
     const writeToken = (token) => {
       streamedContent += token;
-      if (!sentRole) {
-        response.write(
-          sseData({
-            ...streamChunk({ requestModel }),
-            choices: [
-              {
-                index: 0,
-                delta: { role: "assistant" },
-                finish_reason: null,
-              },
-            ],
-          }),
-        );
-        sentRole = true;
-      }
+      writeRole();
 
-      response.write(sseData(streamChunk({ requestModel, content: token })));
+      safeWrite(response, sseData(streamChunk({ requestModel, content: token })));
     };
 
-    const result = await lindy.completeChat({
-      messages: body.messages,
-      model: requestModel,
-      session,
-      tools: body.tools,
-      toolChoice: body.tool_choice,
-      streamToken: useToolAdapter ? undefined : writeToken,
-    });
+    try {
+      const result = await lindy.completeChat({
+        messages: body.messages,
+        model: requestModel,
+        session,
+        tools: body.tools,
+        toolChoice: body.tool_choice,
+        streamToken: useToolAdapter ? undefined : writeToken,
+        signal: abortController.signal,
+      });
 
-    if (result.toolCalls?.length) {
-      writeToolCalls(response, requestModel, result.toolCalls);
-    } else if (!streamedContent && result.content) {
-      writeToken(result.content);
+      if (clientClosed) {
+        console.warn(`${colors.yellow}[${requestId}] completed after client disconnect${colors.reset}`);
+        return;
+      }
+
+      if (result.toolCalls?.length) {
+        writeToolCalls(response, requestModel, result.toolCalls, {
+          includeRole: !sentRole,
+        });
+      } else if (!streamedContent && result.content) {
+        writeToken(result.content);
+      }
+
+      safeWrite(
+        response,
+        sseData(
+          streamChunk({
+            requestModel,
+            finishReason: result.toolCalls?.length ? "tool_calls" : "stop",
+          }),
+        ),
+      );
+      safeWrite(response, "data: [DONE]\n\n");
+      response.end();
+      logRequestEnd(requestId, 200, startedAt);
+    } catch (error) {
+      if (clientClosed || abortController.signal.aborted) {
+        console.warn(`${colors.yellow}[${requestId}] stream aborted: ${error.message}${colors.reset}`);
+        return;
+      }
+
+      const status = error.status || 502;
+      const message = error.message || "Lindy completion failed";
+      console.error(`${colors.red}[${requestId}] stream error: ${message}${colors.reset}`);
+      writeRole();
+      safeWrite(
+        response,
+        sseData(
+          streamChunk({
+            requestModel,
+            content: `\n[Lindy2API error: ${message}]`,
+          }),
+        ),
+      );
+      safeWrite(response, sseData(streamChunk({ requestModel, finishReason: "stop" })));
+      safeWrite(response, "data: [DONE]\n\n");
+      response.end();
+      logRequestEnd(requestId, status, startedAt);
+    } finally {
+      clearInterval(heartbeat);
     }
-
-    response.write(
-      sseData(
-        streamChunk({
-          requestModel,
-          finishReason: result.toolCalls?.length ? "tool_calls" : "stop",
-        }),
-      ),
-    );
-    response.write("data: [DONE]\n\n");
-    response.end();
-    logRequestEnd(requestId, 200, startedAt);
     return;
   }
 
@@ -229,22 +326,26 @@ function sendLocalCompletion({
   );
 }
 
-function writeToolCalls(response, requestModel, toolCalls) {
-  response.write(
-    sseData({
-      ...streamChunk({ requestModel }),
-      choices: [
-        {
-          index: 0,
-          delta: { role: "assistant" },
-          finish_reason: null,
-        },
-      ],
-    }),
-  );
+function writeToolCalls(response, requestModel, toolCalls, options = {}) {
+  if (options.includeRole !== false) {
+    safeWrite(
+      response,
+      sseData({
+        ...streamChunk({ requestModel }),
+        choices: [
+          {
+            index: 0,
+            delta: { role: "assistant" },
+            finish_reason: null,
+          },
+        ],
+      }),
+    );
+  }
 
   toolCalls.forEach((toolCall, index) => {
-    response.write(
+    safeWrite(
+      response,
       sseData({
         ...streamChunk({ requestModel }),
         choices: [
@@ -271,7 +372,23 @@ function writeToolCalls(response, requestModel, toolCalls) {
   });
 }
 
-function maybeGenerateLocalTitle(body) {
+function startSseHeartbeat(response, requestId, requestModel) {
+  const intervalMs = Math.max(Number(config.lindy.streamHeartbeatMs || 0), 0);
+  if (!intervalMs) return null;
+
+  return setInterval(() => {
+    if (response.writableEnded || response.destroyed) return;
+    safeWrite(response, sseData(streamChunk({ requestModel, content: "" })));
+    console.log(`${colors.gray}[${requestId}] stream heartbeat${colors.reset}`);
+  }, intervalMs);
+}
+
+function safeWrite(response, chunk) {
+  if (response.writableEnded || response.destroyed) return false;
+  return response.write(chunk);
+}
+
+function getTitleRequest(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const titleMessage = messages.find((message) => {
     const text = compactContent(message?.content);
@@ -280,23 +397,196 @@ function maybeGenerateLocalTitle(body) {
   const text = compactContent(titleMessage?.content);
 
   if (!text) {
-    return "";
+    return null;
   }
 
-  const userLine =
-    text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => line && !/^generate\s+/i.test(line) && !/^user:?$/i.test(line)) ||
-    "Conversation";
+  return {
+    text,
+    embeddedMessages: extractTitleConversationMessages(text),
+    plainText: stripTitleRequestPrefix(text),
+  };
+}
 
-  return makeTitle(userLine);
+async function resolveTitleResponse({ session, titleRequest, startedAt }) {
+  const titleMessages = titleRequest.embeddedMessages;
+  const titleSession = titleMessages.length
+    ? sessionFromMessages(titleMessages)
+    : session.explicit
+      ? session
+      : null;
+  const waitMs = Math.max(Number(config.lindy.titleWaitMs || 0), 0);
+  const pollMs = Math.max(Number(config.lindy.titlePollMs || 1000), 100);
+  const deadline = Date.now() + waitMs;
+  const latestSince = Math.max(Number(startedAt || Date.now()) - 5000, 0);
+
+  do {
+    if (titleSession || titleMessages.length) {
+      const lindyTitle = await getTitleWithTimeout({
+        session: titleSession,
+        messages: titleMessages,
+        timeoutMs: Math.min(pollMs, 2500),
+      });
+
+      if (lindyTitle) {
+        return {
+          source: "lindy",
+          title: lindyTitle,
+        };
+      }
+    }
+
+    const latestTitle = await getLatestTitleWithTimeout({
+      since: latestSince,
+      timeoutMs: Math.min(pollMs, 2500),
+    });
+    if (latestTitle) {
+      return {
+        source: "lindy-latest",
+        title: latestTitle,
+      };
+    }
+
+    if (Date.now() >= deadline) break;
+    await delay(Math.min(pollMs, Math.max(deadline - Date.now(), 0)));
+  } while (Date.now() < deadline);
+
+  return {
+    source: "fallback",
+    title: fallbackTitle(titleRequest),
+  };
+}
+
+async function getTitleWithTimeout({ session, messages, timeoutMs }) {
+  const abortController = new AbortController();
+  const timer = setTimeout(() => {
+    abortController.abort(new Error("title lookup timeout"));
+  }, timeoutMs);
+
+  try {
+    return await lindy.getConversationTitle({
+      session,
+      messages,
+      refresh: true,
+      signal: abortController.signal,
+    });
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getLatestTitleWithTimeout({ since, timeoutMs }) {
+  const abortController = new AbortController();
+  const timer = setTimeout(() => {
+    abortController.abort(new Error("latest title lookup timeout"));
+  }, timeoutMs);
+
+  try {
+    return await lindy.getLatestConversationTitle({
+      since,
+      refresh: true,
+      signal: abortController.signal,
+    });
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function isTitleGenerationRequest(text) {
-  return /^generate\s+(a\s+)?(short\s+)?title\s+for\s+(this\s+)?(conversation|chat)\s*:/i.test(
-    text,
-  );
+  return TITLE_REQUEST_PREFIX_RE.test(text);
+}
+
+function extractTitleConversationMessages(text) {
+  const body = stripTitleRequestPrefix(text);
+
+  const jsonMessages = tryParseTitleMessagesJson(body);
+  if (jsonMessages.length) return jsonMessages;
+
+  const markerRegex =
+    /(?:^|\n)\s*(system|developer|user|human|assistant|ai|tool)\s*:\s*/gi;
+  const markers = [...body.matchAll(markerRegex)];
+  if (markers.length === 0) return [];
+
+  return markers
+    .map((match, index) => {
+      const next = markers[index + 1];
+      const start = match.index + match[0].length;
+      const end = next ? next.index : body.length;
+      const content = body.slice(start, end).trim();
+      if (!content) return null;
+      return {
+        role: normalizeRole(match[1]),
+        content,
+      };
+    })
+    .filter(Boolean);
+}
+
+function stripTitleRequestPrefix(text) {
+  return String(text || "").replace(TITLE_REQUEST_PREFIX_RE, "").trim();
+}
+
+function fallbackTitle(titleRequest) {
+  const candidate =
+    titleRequest.embeddedMessages.find((message) => message.role === "user")
+      ?.content ||
+    titleRequest.embeddedMessages[0]?.content ||
+    titleRequest.plainText;
+  const title = makeTitle(candidate || "");
+
+  if (
+    !title ||
+    isTitleGenerationRequest(title) ||
+    /^generate\b/i.test(title) ||
+    /^(conversation|converstation|converstion|chat|session)$/i.test(title)
+  ) {
+    return "Conversation";
+  }
+
+  return title;
+}
+
+function tryParseTitleMessagesJson(text) {
+  try {
+    const parsed = JSON.parse(text);
+    const messages = Array.isArray(parsed) ? parsed : parsed?.messages;
+    if (!Array.isArray(messages)) return [];
+    return messages
+      .map((message) => {
+        const content = compactContent(message?.content).trim();
+        if (!content) return null;
+        return {
+          role: normalizeRole(message?.role),
+          content,
+        };
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function normalizeRole(role) {
+  const normalized = String(role || "").toLowerCase();
+  if (normalized === "human") return "user";
+  if (normalized === "ai") return "assistant";
+  if (["system", "developer", "assistant", "tool"].includes(normalized)) {
+    return normalized;
+  }
+  return "user";
+}
+
+function sessionFromMessages(messages) {
+  const fallback = fallbackSessionKey(messages);
+  return {
+    source: fallback.source,
+    key: fallback.key,
+    hash: hashText(`${fallback.source}:${fallback.key}`),
+    explicit: false,
+  };
 }
 
 function makeTitle(text) {
@@ -416,6 +706,10 @@ function hashText(text) {
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function authorize(request) {
   if (!config.apiKey) return;
 
@@ -490,6 +784,15 @@ function printStartupBanner() {
   );
   console.log(
     `${colors.gray}Default model: ${config.lindy.defaultModel}; system messages passed: ${config.lindy.includeSystemMessages}${colors.reset}`,
+  );
+  console.log(
+    `${colors.gray}Timeouts: chat=${config.lindy.completionTimeoutMs}ms; tools=${config.lindy.toolCompletionTimeoutMs}ms; settle=${config.lindy.completionSettleMs}ms${colors.reset}`,
+  );
+  console.log(
+    `${colors.gray}Title wait: ${config.lindy.titleWaitMs}ms; poll=${config.lindy.titlePollMs}ms${colors.reset}`,
+  );
+  console.log(
+    `${colors.gray}State backend: ${config.lindy.stateBackend} (${config.lindy.stateDbFile || config.lindy.stateFile})${colors.reset}`,
   );
   console.log(
     `${colors.gray}Tool docs: ${config.lindy.toolDocsUrl || "not configured"}${colors.reset}`,
