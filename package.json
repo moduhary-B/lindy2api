@@ -1,0 +1,14 @@
+{
+  "name": "lindy2api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenAI-compatible API shim for Lindy.ai internal chat APIs.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "check": "node --check src/server.js && node --check src/lindy.js && node --check src/socketcluster.js && node --check src/openai.js && node --check src/tool_adapter.js && node --check src/env.js"
+  }
+}
