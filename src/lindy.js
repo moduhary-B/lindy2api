@@ -10,6 +10,7 @@ import {
 } from "./openai.js";
 import {
   parseToolAdapterResponse,
+  renderToolRepairPrompt,
   renderToolPrompt,
   TOOL_ADAPTER_VERSION,
 } from "./tool_adapter.js";
@@ -291,12 +292,44 @@ export class LindyClient {
 
       if (hasTools) {
         const parsed = parseToolAdapterResponse(completion.content, tools);
+        logParsedToolResponse(this.logger, parsed, "initial");
         completion = {
           ...completion,
           content: parsed.content,
           toolCalls: parsed.toolCalls,
           rawContent: parsed.raw,
         };
+
+        if (!parsed.parsed && !completion.toolCalls?.length) {
+          const repairPrompt = renderToolRepairPrompt({
+            previousText: parsed.raw,
+            tools,
+            docsUrl: this.config.toolDocsUrl,
+          });
+          this.logger.info?.(
+            `[lindy] tool response was prose; requesting JSON repair promptChars=${repairPrompt.length}`,
+          );
+          await this.sendMessageToSubTask({
+            subTaskId: task.subTaskId,
+            message: repairPrompt,
+            modelOverride: mapModelOverride(requestModel),
+          });
+          const repaired = await this.collectCompletionFromSocket({
+            socket,
+            subTaskId: task.subTaskId,
+            subTaskNodeId: task.subTaskNodeId,
+            afterAssistantEventId: completion.lastAssistantEventId,
+            timeoutMs: this.config.completionTimeoutMs,
+          });
+          const reparsed = parseToolAdapterResponse(repaired.content, tools);
+          logParsedToolResponse(this.logger, reparsed, "repair");
+          completion = {
+            ...repaired,
+            content: reparsed.content,
+            toolCalls: reparsed.toolCalls,
+            rawContent: reparsed.raw,
+          };
+        }
       }
 
       const nextHistory = [
@@ -763,6 +796,27 @@ function assertMutationSuccess(result, name) {
 function mapModelOverride(model) {
   if (!model || model === "lindy-auto") return "auto";
   return model;
+}
+
+function logParsedToolResponse(logger, parsed, stage) {
+  if (parsed.toolCalls?.length) {
+    const names = parsed.toolCalls
+      .map((toolCall) => toolCall.function?.name || "unknown")
+      .join(",");
+    logger.info?.(`[lindy] tool ${stage} parsed calls=${names}`);
+    return;
+  }
+
+  if (parsed.parsed) {
+    logger.info?.(
+      `[lindy] tool ${stage} parsed final contentChars=${parsed.content?.length || 0}`,
+    );
+    return;
+  }
+
+  logger.info?.(
+    `[lindy] tool ${stage} response prose rawChars=${parsed.raw?.length || 0}`,
+  );
 }
 
 function getConversationDelta(conversation, incomingMessages) {

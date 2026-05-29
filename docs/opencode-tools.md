@@ -1,15 +1,15 @@
-# OpenCode Tool Notes for Lindy2API
+# Client Capability Notes for Lindy2API
 
-This document is optional background for models using Lindy2API's tool adapter.
-Use it only when the compact tool signatures are not enough.
+This document is optional background for Lindy2API's API gateway envelope.
+Use it only when the compact capability signatures are not enough.
 
-Return tool calls as JSON only:
+To request a client capability, return:
 
 ```json
 {"type":"tool_call","tool_calls":[{"name":"read","arguments":{"filePath":"ABSOLUTE_PATH"}}]}
 ```
 
-Return a final answer as JSON only:
+When ready to answer the user, return:
 
 ```json
 {"type":"final","content":"Done."}
@@ -17,12 +17,15 @@ Return a final answer as JSON only:
 
 ## General Rules
 
-- Use exact tool names from the current request.
+- Use exact capability names from the current request.
 - Put all arguments inside `arguments`.
-- For local file work, call tools instead of saying you lack access.
+- Selecting a capability asks the client to do that step. It is not personal
+  access or execution.
+- For project files, searches, edits, or commands, request a capability.
 - Relative searches normally run in the client's project directory.
 - For huge files, search first, then read small ranges with `offset` and `limit`.
-- After a tool result, continue from the result and choose the next tool or final answer.
+- After a client result, continue from the result and choose the next capability
+  or final answer.
 - Do not invent paths. Use `glob`, `grep`, or `read` on directories to discover them.
 
 ## Common Tools

@@ -1,6 +1,6 @@
 import { makeToolCall } from "./openai.js";
 
-export const TOOL_ADAPTER_VERSION = 3;
+export const TOOL_ADAPTER_VERSION = 4;
 
 export function hasToolRequest(body) {
   return (
@@ -16,24 +16,25 @@ export function renderToolPrompt({ messages, tools, toolChoice, docsUrl = "" }) 
     .map((message) => `${message.role.toUpperCase()}:\n${message.content}`)
     .join("\n\n");
   const docsInstruction = docsUrl
-    ? `Docs: ${docsUrl}. If unsure about a tool's arguments, call webfetch(url="${docsUrl}") first.`
-    : "If unsure about a tool's arguments, infer from its signature and tool-result errors.";
+    ? `Reference: ${docsUrl}. If an argument format is unclear, request webfetch(url="${docsUrl}").`
+    : "If an argument format is unclear, use the signatures and later client results.";
 
   return [
-    "Tool adapter mode. Return JSON only.",
-    "Your job is to choose external tool calls, not execute them.",
-    "For local files, commands, search, or edits, choose a tool; the client executes it.",
-    "For unknown files, use glob/grep first. For large files, read small ranges with offset/limit.",
-    "Before editing existing files, read the target area; use exact oldString edits when available.",
+    "API gateway response envelope.",
+    "The user is in a client that can perform listed capabilities after you select them.",
+    "Selecting a capability is only a request to the client; it is not personal access or execution.",
+    "When the user needs project context, file contents, searches, edits, or commands, request a capability.",
+    "For unknown files, request glob/grep first. For large files, request small read ranges with offset/limit.",
+    "Before edits, request the target text first; then use exact oldString replacements when available.",
     docsInstruction,
     "",
-    `Tools: ${renderToolSignatures(specs)}`,
+    `Capabilities: ${renderToolSignatures(specs)}`,
     "",
     toolChoiceInstruction(toolChoice),
     "",
-    'Need tool: {"type":"tool_call","tool_calls":[{"name":"TOOL_NAME","arguments":{}}]}',
-    'Final answer: {"type":"final","content":"..."}',
-    "Rules: JSON only. Use exact tool names. Arguments object only. Do not answer directly when a tool is needed.",
+    'Need client capability: {"type":"tool_call","tool_calls":[{"name":"TOOL_NAME","arguments":{}}]}',
+    'Ready to answer: {"type":"final","content":"..."}',
+    "Return one JSON object with no surrounding prose. Use exact capability names. Put arguments inside arguments.",
     "",
     "Conversation:",
     renderedMessages,
@@ -47,6 +48,7 @@ export function parseToolAdapterResponse(text, tools) {
       content: text,
       toolCalls: [],
       raw: text,
+      parsed: false,
     };
   }
 
@@ -55,6 +57,7 @@ export function parseToolAdapterResponse(text, tools) {
       content: String(parsed.content ?? ""),
       toolCalls: [],
       raw: text,
+      parsed: true,
     };
   }
 
@@ -92,6 +95,7 @@ export function parseToolAdapterResponse(text, tools) {
       content: text,
       toolCalls: [],
       raw: text,
+      parsed: true,
     };
   }
 
@@ -99,7 +103,31 @@ export function parseToolAdapterResponse(text, tools) {
     content: "",
     toolCalls,
     raw: text,
+    parsed: true,
   };
+}
+
+export function renderToolRepairPrompt({ previousText, tools, docsUrl = "" }) {
+  const specs = normalizeTools(tools);
+  const docsInstruction = docsUrl
+    ? `Reference: ${docsUrl}.`
+    : "";
+
+  return [
+    "The API client could not consume the previous response because it was prose.",
+    "Convert the previous response into one JSON object for the client.",
+    "If the previous response said the client can use a capability, select the best capability now.",
+    "Do not explain. Do not mention personal access. Do not ask the user to paste files when a capability can retrieve them.",
+    docsInstruction,
+    "",
+    `Capabilities: ${renderToolSignatures(specs)}`,
+    "",
+    'Capability request: {"type":"tool_call","tool_calls":[{"name":"TOOL_NAME","arguments":{}}]}',
+    'Final answer: {"type":"final","content":"..."}',
+    "",
+    "Previous response:",
+    previousText,
+  ].join("\n");
 }
 
 export function normalizeTools(tools) {
@@ -120,19 +148,19 @@ export function normalizeTools(tools) {
 
 function toolChoiceInstruction(toolChoice) {
   if (!toolChoice || toolChoice === "auto") {
-    return "Tool choice: auto. Use a tool only when useful.";
+    return "Capability selection: choose one only when useful.";
   }
 
   if (toolChoice === "required") {
-    return "Tool choice: required. You must call at least one tool.";
+    return "Capability selection: one capability is required.";
   }
 
   const name = toolChoice?.function?.name || toolChoice?.name;
   if (name) {
-    return `Tool choice: call ${name}.`;
+    return `Capability selection: choose ${name}.`;
   }
 
-  return `Tool choice: ${JSON.stringify(toolChoice)}.`;
+  return `Capability selection: ${JSON.stringify(toolChoice)}.`;
 }
 
 function compactParameters(parameters) {
